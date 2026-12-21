@@ -7594,6 +7594,8 @@ function DashboardPage({ allData, projects, onNavigate, milestones, onMarkEmailS
   };
   const [highlightKey, setHighlightKey] = React.useState(null);
   const [tt, setTt] = React.useState({ visible:false, text:"", x:0, y:0 });
+  const [showSend, setShowSend] = React.useState(false);
+  const [selMgrs, setSelMgrs] = React.useState(() => new Set());
   const showTt = (text, e) => { if (text) setTt({ visible:true, text, x:e.clientX, y:e.clientY }); };
   const moveTt = (e) => setTt(t => t.visible ? { ...t, x:e.clientX, y:e.clientY } : t);
   const hideTt = () => setTt(t => ({ ...t, visible:false }));
@@ -8240,6 +8242,78 @@ function DashboardPage({ allData, projects, onNavigate, milestones, onMarkEmailS
 
   const visibleZones = zones.filter(z => z.items.length > 0);
 
+  // ── ייצוא/שליחת סטטוס למנהלים (אקסל + מייל) ──────────────────────────────
+  const typeLabel = t => t==="increase" ? "הגדלה" : t==="invoice" ? "חשבון" : "יועץ";
+  // שלבים שבהם באמת ממתינים לאישור של מנהל פנימי. בהמתנה להצעת מחיר / העברה למזמין / החזרה ליועץ — אין "מאשר".
+  const APPROVAL_STAGES = ["recommendation","pm","um","increase_um"];
+  const approverFor = it => APPROVAL_STAGES.includes(it.stage) ? (it.managerName||"") : "";
+  const statusHeaders = ["סוג","פרויקט","תחום","יועץ","פרטים","סכום","תאריך","סטטוס","ממתין לאישור"];
+  const statusAoa = [statusHeaders, ...visibleZones.flatMap(z => z.items.map(it => [
+    typeLabel(it.type), it.projName, it.fieldName||"", it.label!=="—"?it.label:"",
+    it.detail||it.tooltip||"", fmtVal(it),
+    new Date(it.pendingSince||it.createdAt||Date.now()).toLocaleDateString("en-GB"), z.title,
+    approverFor(it),
+  ]))];
+  const hasStatusItems = statusAoa.length > 1;
+
+  const downloadStatusXlsx = () => {
+    const H  = { font:{bold:true,sz:11,color:{rgb:"FFFFFF"}}, fill:{fgColor:{rgb:"1E40AF"},patternType:"solid"}, alignment:{horizontal:"right",vertical:"center"} };
+    const D0 = { font:{sz:10}, fill:{fgColor:{rgb:"FFFFFF"},patternType:"solid"}, alignment:{horizontal:"right"} };
+    const D1 = { font:{sz:10}, fill:{fgColor:{rgb:"F0F9FF"},patternType:"solid"}, alignment:{horizontal:"right"} };
+    const wb = XLSX.utils.book_new();
+    wb.Workbook = { Views: [{ RTL: true }] };               // RTL ברמת הקובץ
+    const ws = XLSX.utils.aoa_to_sheet(statusAoa);
+    ws["!views"] = [{ rightToLeft: true }];                 // RTL ברמת הגיליון → עמודה A מימין
+    ws["!cols"] = [10,20,14,16,26,14,12,22,18].map(wch => ({ wch }));
+    const rng = XLSX.utils.decode_range(ws["!ref"]||"A1:A1");
+    ws["!autofilter"] = { ref: ws["!ref"] };                // סינון בכל העמודות
+    const styleRow = (r, s) => { for (let c=0;c<=rng.e.c;c++){ const a=XLSX.utils.encode_cell({r,c}); if(!ws[a]) ws[a]={v:"",t:"s"}; ws[a].s=s; } };
+    styleRow(0, H);
+    for (let r=1; r<=rng.e.r; r++) styleRow(r, r%2===1 ? D0 : D1);
+    XLSX.utils.book_append_sheet(wb, ws, "סטטוס לוח בקרה");
+    const out = XLSX.write(wb, { bookType:"xlsx", type:"array" });
+    const url = URL.createObjectURL(new Blob([out], { type:"application/octet-stream" }));
+    const a = document.createElement("a");
+    a.href = url; a.download = "סטטוס_לוח_בקרה.xlsx";
+    document.body.appendChild(a); a.click(); document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  };
+
+  // אין חסימת read-only — ייצוא/שליחת סטטוס היא פעולת צפייה/שיתוף, לא שינוי נתונים
+  const sendStatus = () => {
+    const to = (managers||[]).filter(m => m.email && selMgrs.has(m.email.trim())).map(m => m.email.trim());
+    if (!to.length) return;
+    downloadStatusXlsx();
+    const body = "שלום רב,\n\nלהלן סטטוס הטיפול בהתקשרויות עם יועצים ובחשבונות.\nבמידה וקיים חשבון שלא אישרתם, אנא דאגו לאשרו בהקדם.\n\nבברכה,";
+    const subject = "סטטוס הטיפול בהתקשרויות עם יועצים ובחשבונות";
+    // גוף המייל כ-HTML עם dir="rtl" ללוח, כדי שההדבקה ב-Outlook תהיה מימין לשמאל
+    const esc = s => String(s||"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+    const html = `<div dir="rtl" style="font-family:Arial,sans-serif;font-size:13px;direction:rtl;text-align:right">${
+      body.split("\n").map(l => l.trim() ? `<p style="margin:2px 0">${esc(l)}</p>` : `<p style="margin:5px 0">&nbsp;</p>`).join("")
+    }</div>`;
+    const onCopy = e => { e.clipboardData.setData("text/html", html); e.clipboardData.setData("text/plain", body); e.preventDefault(); };
+    document.addEventListener("copy", onCopy);
+    document.execCommand("copy");
+    document.removeEventListener("copy", onCopy);
+    const toParam = to.map(e => encodeURIComponent(e)).join(";");
+    window.location.href = `mailto:${toParam}?subject=${encodeURIComponent(subject)}`;
+    setShowSend(false);
+  };
+  const toggleMgr = (email) => setSelMgrs(prev => { const n = new Set(prev); n.has(email) ? n.delete(email) : n.add(email); return n; });
+  const openSend  = () => {
+    // סימון ברירת מחדל: רק מנהלים שממתינים לאישורם בפועל (אותם שלבים כמו עמודת "ממתין לאישור")
+    const approverEmails = new Set(), approverNames = new Set();
+    visibleZones.forEach(z => z.items.forEach(it => {
+      if (!APPROVAL_STAGES.includes(it.stage)) return;
+      if (it.managerEmail) approverEmails.add(it.managerEmail.trim());
+      if (it.managerName)  approverNames.add(it.managerName.trim());
+    }));
+    const pre = (managers||[]).filter(m => m.email &&
+      (approverEmails.has(m.email.trim()) || (m.name && approverNames.has(m.name.trim()))));
+    setSelMgrs(new Set(pre.map(m => m.email.trim())));
+    setShowSend(true);
+  };
+
   return (
     <div className="fade" style={{ display:"flex", flexDirection:"column", flex:1, minHeight:0, overflow:"hidden" }}>
       {tt.visible && (
@@ -8249,11 +8323,58 @@ function DashboardPage({ allData, projects, onNavigate, milestones, onMarkEmailS
           {tt.text}
         </div>
       )}
+      {showSend && (
+        <div style={{ position:"fixed", inset:0, background:"rgba(0,0,0,0.45)", zIndex:9999, display:"flex", alignItems:"center", justifyContent:"center" }}
+             onClick={() => setShowSend(false)}>
+          <div style={{ background:"#fff", borderRadius:4, padding:28, maxWidth:460, width:"95%", maxHeight:"85vh", overflowY:"auto", boxShadow:"0 8px 40px rgba(0,0,0,0.18)", direction:"rtl", fontFamily:"'Heebo',sans-serif" }}
+               onClick={e => e.stopPropagation()}>
+            <div style={{ fontWeight:800, fontSize:17, marginBottom:6, color:"#0D0D0D" }}>שליחת סטטוס למנהלים</div>
+            <div style={{ fontSize:13, color:"#767676", marginBottom:14 }}>בחרי למי לשלוח את טבלת הסטטוס ({statusAoa.length-1} פריטים).</div>
+            <div style={{ display:"flex", flexDirection:"column", gap:2, marginBottom:16 }}>
+              {(managers||[]).length === 0 ? (
+                <div style={{ fontSize:13, color:"#9A9A9A", padding:"8px 0" }}>לא הוגדרו מנהלים.</div>
+              ) : (managers||[]).map((m, i) => {
+                const noEmail = !m.email;
+                return (
+                  <label key={m.email || m.name || i}
+                    style={{ display:"flex", alignItems:"center", gap:10, padding:"8px 10px", borderRadius:6, cursor:noEmail?"not-allowed":"pointer", background:i%2===0?"#F7F8FA":"#fff", opacity:noEmail?0.5:1 }}>
+                    <input type="checkbox" disabled={noEmail} checked={!noEmail && selMgrs.has((m.email||"").trim())}
+                      onChange={() => toggleMgr((m.email||"").trim())} style={{ width:16, height:16, cursor:noEmail?"not-allowed":"pointer" }} />
+                    <div style={{ display:"flex", flexDirection:"column", flex:1, minWidth:0 }}>
+                      <span style={{ fontSize:13, fontWeight:700, color:"#0D0D0D" }}>{m.name || "ללא שם"}</span>
+                      <span style={{ fontSize:12, color:"#767676", overflow:"hidden", textOverflow:"ellipsis", whiteSpace:"nowrap" }}>{m.email || "אין אימייל"}</span>
+                    </div>
+                  </label>
+                );
+              })}
+            </div>
+            <div style={{ padding:"7px 12px", background:"#FAF2E6", border:"1px solid #F0D4B0", borderRadius:4, fontSize:12, color:"#5C3D10", marginBottom:16, lineHeight:1.6 }}>
+              לאחר הלחיצה: ① קובץ האקסל יירד — גררי אותו לתוך המייל. ② בגוף המייל הדביקי (Ctrl+V) את הטקסט.
+            </div>
+            <div style={{ display:"flex", gap:10, justifyContent:"flex-end" }}>
+              <button onClick={() => setShowSend(false)}
+                style={{ padding:"8px 18px", borderRadius:4, border:"1.5px solid #E2E5EA", background:"#F7F8FA", fontSize:13, fontWeight:600, cursor:"pointer", fontFamily:"'Heebo',sans-serif", color:"#444444" }}>
+                ביטול
+              </button>
+              <button onClick={sendStatus} disabled={selMgrs.size === 0}
+                style={{ padding:"8px 22px", borderRadius:4, border:"none", background:selMgrs.size?"#0B1F3A":"#9AA5B1", fontSize:13, fontWeight:700, cursor:selMgrs.size?"pointer":"not-allowed", fontFamily:"'Heebo',sans-serif", color:"#fff" }}>
+                📧 שלח
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
       <div style={{ flexShrink:0, padding:"28px 32px 0" }}>
-        <div style={{ marginBottom:24 }}>
-          <div style={{ fontSize:11, color:"#767676", fontWeight:600, letterSpacing:"0.06em", textTransform:"uppercase", marginBottom:4 }}>גיליון גלובלי</div>
-          <h1 style={{ fontSize:24, fontWeight:900, color:"#0D0D0D", margin:0 }}>לוח בקרה</h1>
-          <div style={{ fontSize:13, color:"#767676", marginTop:2 }}>מעקב סטטוס יועצים, הגדלות וחשבונות בכל הפרויקטים</div>
+        <div style={{ marginBottom:24, display:"flex", alignItems:"flex-start", justifyContent:"space-between", gap:16 }}>
+          <div>
+            <div style={{ fontSize:11, color:"#767676", fontWeight:600, letterSpacing:"0.06em", textTransform:"uppercase", marginBottom:4 }}>גיליון גלובלי</div>
+            <h1 style={{ fontSize:24, fontWeight:900, color:"#0D0D0D", margin:0 }}>לוח בקרה</h1>
+            <div style={{ fontSize:13, color:"#767676", marginTop:2 }}>מעקב סטטוס יועצים, הגדלות וחשבונות בכל הפרויקטים</div>
+          </div>
+          <button onClick={openSend} disabled={!hasStatusItems} className="allow-readonly"
+            style={{ fontSize:13, padding:"8px 14px", borderRadius:4, border:"1px solid #C6E8D4", background:hasStatusItems?"#EFF7F3":"#F0F2F5", color:hasStatusItems?"#1C4532":"#9A9A9A", cursor:hasStatusItems?"pointer":"not-allowed", fontFamily:"'Heebo',sans-serif", fontWeight:600, display:"flex", alignItems:"center", gap:6, whiteSpace:"nowrap", flexShrink:0 }}>
+            📥 ייצוא ושליחת סטטוס
+          </button>
         </div>
       </div>
       <div style={{ flex:1, overflowY:"auto", minHeight:0, padding:"0 32px 32px" }}>
