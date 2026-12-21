@@ -916,9 +916,22 @@ const findMilestoneTemplate = (milestones, companyId, fieldName) => {
   const key = Object.keys(company).find(k => professionEquivalent(k, fieldName));
   return key ? company[key] : null;
 };
+// תחום "מנהל פרויקט" — סובלני לכתיב "פרוייקט"/"פרויקט", לתווים נסתרים ולשדה מערך.
+const _isPMField = (field) => {
+  const norm = s => _normSupName(Array.isArray(s) ? s.join(" ") : s).replace(/י+/g, "י"); // כיווץ יו"דים כפולות
+  return norm(field).includes(norm("מנהל פרויקט"));
+};
+// קטגוריית פיתוח/נוף — מאחדת "פיתוח","נוף","אדריכל נוף","אדריכלות נוף" לקטגוריה אחת.
+const _isDevLandscapeField = (field) => {
+  const f = _normSupName(Array.isArray(field) ? field.join(" ") : field);
+  return f.includes(_normSupName("פיתוח")) || f.includes(_normSupName("נוף"));
+};
 // אחוז התחום מגיליון הסטטיסטיקה, עם סובלנות לווריאציות שם-תחום (אדריכל↔אדריכלות וכו').
 const profStatPct = (statsRows, fieldName) => {
   const rows = statsRows || [];
+  // קטגוריית פיתוח/נוף: האחוז = סכום כל השורות בקטגוריה (עקבי עם devPct)
+  if (_isDevLandscapeField(fieldName))
+    return rows.filter(r => _isDevLandscapeField(r.field)).reduce((s,r)=>s+Number(r.pct||0),0);
   const exact = rows.find(r => r.field === fieldName);
   if (exact) return Number(exact.pct || 0);
   const m = rows.find(r => professionEquivalent(r.field, fieldName));
@@ -1222,7 +1235,7 @@ const buildFeeBreakdownLines = (consultant, openingData, budgetState, statsRows)
       `שכר טרחה בסיסי לאדריכל: ${fmt(archBase * pct / 100)}`,
     ];
   }
-  if (role.includes("מנהל פרויקט")) {
+  if (_isPMField(role)) {
     const globalEst = Number((budgetState||{}).contractorEst || 0);
     if (!globalEst) return [];
     const hist = consultant.contractorEstHistory;
@@ -1388,7 +1401,7 @@ function QuotesTab({ rows, setRows, suppliers, highlightFieldId, budgetState, op
       const fn = field.fieldName || "";
       if (!cEst || !pct) return 0;
       if (["אדריכל","אדריכלות","אדריכלים"].includes((fn||"").trim())) return archBase * pct;
-      if (fn.includes("מנהל פרויקט")) return cEst * pct;
+      if (_isPMField(fn)) return cEst * pct;
       const pp = profStatPct(statsRows, fn)/100;
       return cEst * pp * pct;
     };
@@ -1424,7 +1437,7 @@ function QuotesTab({ rows, setRows, suppliers, highlightFieldId, budgetState, op
           const fn = field.fieldName || "";
           if (!cEst || !pct) return 0;
           if (["אדריכל","אדריכלות","אדריכלים"].includes((fn||"").trim())) return archBase * pct;
-          if (fn.includes("מנהל פרויקט")) return cEst * pct;
+          if (_isPMField(fn)) return cEst * pct;
           const pp = profStatPct(statsRows, fn)/100;
           return cEst * pp * pct;
         };
@@ -1550,7 +1563,7 @@ function QuotesTab({ rows, setRows, suppliers, highlightFieldId, budgetState, op
               const fn = field.fieldName || "";
               if (!cEst || !pct) return 0;
               if (["אדריכל","אדריכלות","אדריכלים"].includes((fn||"").trim())) return archBase * pct;
-              if (fn.includes("מנהל פרויקט")) return cEst * pct;
+              if (_isPMField(fn)) return cEst * pct;
               const pp = profStatPct(statsRows, fn)/100;
               return cEst * pp * pct;
             };
@@ -1894,7 +1907,7 @@ function FieldGroup({ field, onDelete, onUpdateConsultants, onRename, suppliers,
                     const fieldName = field.fieldName || "";
                     let fee = 0;
                     if (["אדריכל","אדריכלות","אדריכלים"].includes((fieldName||"").trim()) && cEst) fee = archBase * pct;
-                    else if (fieldName.includes("מנהל פרויקט") && cEst) fee = cEst * pct;
+                    else if (_isPMField(fieldName) && cEst) fee = cEst * pct;
                     else if (cEst) { const pp = profStatPct(statsRows, fieldName)/100; fee = cEst * pp * pct; }
                     return fee ? <span style={{ fontSize:12, color:"#444444" }}>{fmt(fee)}</span> : <span style={{ fontSize:11, color:"#9A9A9A" }}>—</span>;
                   })()}
@@ -2090,29 +2103,6 @@ function ConsultantModal({ consultant, onClose, onSave, budgetState, statsRows, 
   // Only approved increases count toward totals
   const totalInc  = increases.filter(x => x.approvedIncrease).reduce((s,x) => s + Number(x.amount||0), 0);
 
-  // BIM — 15% of planning-phase portion (milestones with planOnly=true)
-  // _liveFee = actual ₪ fee (same as initialFee in ContractorTab); baseVal for % consultants is the % not ₪
-  const baseFee = consultant._liveFee ?? baseVal;
-  const consultantField = (consultant.field || consultant.role || "").trim();
-  const effectiveMilestones = consultantField
-    ? ((localMilestones||{})[consultantField] || findMilestoneTemplate(milestones, companyId, consultantField) || [])
-    : [];
-  const planningPct = effectiveMilestones.filter(m => m.planOnly).reduce((s,m) => s + Number(m.pct||0), 0);
-  const bimAmount = Math.round(baseFee * planningPct / 100 * 0.15);
-  const bimEnabled = increases.some(x => x.isBIM);
-  const toggleBIM = (enabled) => {
-    const withoutBIM = increases.filter(x => !x.isBIM);
-    if (enabled) {
-      const bimInc = { id: "bim-" + Date.now(), reason: "הגדלה עבור BIM (15%)", amount: String(bimAmount), date: new Date().toISOString().split("T")[0], planOnly: true, isBIM: true, sentToManager: false, sentToMunicipality: false, approvedIncrease: false, createdAt: Date.now() };
-      const newInc = [...withoutBIM, bimInc];
-      setIncreases(newInc);
-      onSave({ ...consultant, increases: newInc, contacts, exportNotes });
-    } else {
-      setIncreases(withoutBIM);
-      onSave({ ...consultant, increases: withoutBIM, contacts, exportNotes });
-    }
-  };
-
   React.useEffect(() => {
     if (scrollToIncreaseId) {
       setTimeout(() => {
@@ -2145,7 +2135,7 @@ function ConsultantModal({ consultant, onClose, onSave, budgetState, statsRows, 
   })();
 
   // ── Project Manager calculation ──────────────────────────────────────────────
-  const isPM = (consultant.role||"").includes("מנהל פרויקט") && consultant.payType === "אחוזים";
+  const isPM = _isPMField(consultant.role) && consultant.payType === "אחוזים";
   const pmCalc = (() => {
     if (!isPM) return null;
     const globalEst = Number((budgetState||{}).contractorEst || 0);
@@ -2170,6 +2160,33 @@ function ConsultantModal({ consultant, onClose, onSave, budgetState, statsRows, 
     const conFee     = profBase * conPct / 100;
     return { contractorEst, profPct, profBase, conPct, conFee, noProfPct: false };
   })();
+
+  // BIM — 15% of planning-phase portion (milestones with planOnly=true).
+  // baseFee = שכר הטרחה בש"ח — אותו מקור כמו הסה"כ המוצג, כדי שיעבוד גם ליועצים מיובאים (ללא _liveFee).
+  const baseFee = _subTotal !== null ? _subTotal
+    : isArchitect && archCalc   ? archCalc.archFee
+    : isPM && pmCalc            ? pmCalc.pmFee
+    : isOtherPct && otherCalc   ? otherCalc.conFee
+    : (Number(consultant.value||0) || Number(consultant.contractFee||0) || consultant._liveFee || 0);
+  const consultantField = (consultant.field || consultant.role || "").trim();
+  const effectiveMilestones = consultantField
+    ? ((localMilestones||{})[consultantField] || findMilestoneTemplate(milestones, companyId, consultantField) || [])
+    : [];
+  const planningPct = effectiveMilestones.filter(m => m.planOnly).reduce((s,m) => s + Number(m.pct||0), 0);
+  const bimAmount = Math.round(baseFee * planningPct / 100 * 0.15);
+  const bimEnabled = increases.some(x => x.isBIM);
+  const toggleBIM = (enabled) => {
+    const withoutBIM = increases.filter(x => !x.isBIM);
+    if (enabled) {
+      const bimInc = { id: "bim-" + Date.now(), reason: "הגדלה עבור BIM (15%)", amount: String(bimAmount), date: new Date().toISOString().split("T")[0], planOnly: true, isBIM: true, sentToManager: false, sentToMunicipality: false, approvedIncrease: false, createdAt: Date.now() };
+      const newInc = [...withoutBIM, bimInc];
+      setIncreases(newInc);
+      onSave({ ...consultant, increases: newInc, contacts, exportNotes });
+    } else {
+      setIncreases(withoutBIM);
+      onSave({ ...consultant, increases: withoutBIM, contacts, exportNotes });
+    }
+  };
 
   // פירוט חישוב שכר הטרחה הבסיסי למיילי הגדלות — לוגיקה משותפת עם התזכורות
   const feeBreakdownLines = () => buildFeeBreakdownLines(consultant, openingData, budgetState, statsRows);
@@ -2322,8 +2339,7 @@ function ConsultantModal({ consultant, onClose, onSave, budgetState, statsRows, 
           : x.sentToMunicipality ? "הועבר לחברה העירונית"
           : x.sentToManager      ? "הועבר לאישור מנהל"
           : "ממתין";
-        const currentFee = (isArchitect && archCalc?.archFee) || (isPM && pmCalc?.pmFee) || (isOtherPct && otherCalc?.conFee) || 0;
-        const effectiveContractFee = consultant.contractFee || consultant._liveFee || currentFee;
+        const effectiveContractFee = baseFee;
         const approvedInc = updatedIncreases.filter(x => x.approvedIncrease).reduce((s,x) => s + Number(x.amount||0), 0);
         const approvedTotal = effectiveContractFee + approvedInc;
         const _unitMgr = (managers||[]).find(m => m.role === "unit");
@@ -2354,8 +2370,7 @@ function ConsultantModal({ consultant, onClose, onSave, budgetState, statsRows, 
           : x.sentToMunicipality ? "הועבר לחברה העירונית"
           : x.sentToManager      ? "הועבר לאישור מנהל"
           : "ממתין";
-        const currentFee = (isArchitect && archCalc?.archFee) || (isPM && pmCalc?.pmFee) || (isOtherPct && otherCalc?.conFee) || 0;
-        const effectiveContractFee = consultant.contractFee || consultant._liveFee || currentFee;
+        const effectiveContractFee = baseFee;
         const approvedInc = updatedIncreases.filter(x => x.approvedIncrease).reduce((s,x) => s + Number(x.amount||0), 0);
         const approvedTotal = effectiveContractFee + approvedInc;
         const _incField = consultant.role || consultant.name || "";
@@ -2844,7 +2859,7 @@ function ConsultantsTab({ rows, setRows, quotesRows, budgetState, statsRows, ope
           const aBase = archBaseManual > 0 ? archBaseManual : cEst - cEst * dPct / 100;
           const isPct = (c.payType||"אחוזים") === "אחוזים";
           const isArch = isPct && ["אדריכל","אדריכלות","אדריכלים"].includes((fg.fieldName||"").trim());
-          const isPMRole = isPct && (fg.fieldName||"").includes("מנהל פרויקט");
+          const isPMRole = isPct && _isPMField(fg.fieldName);
           const pct = Number(c.value||0) / 100;
           let liveFee = 0;
           if (c.subItems?.length > 0) liveFee = c.subItems.reduce((s,it)=>s+Number(it.amount||0),0);
@@ -3267,7 +3282,7 @@ function AccountsTab({ rows, setRows, quotesRows, consultantsRows, setConsultant
       if (!c.approved || !c.name?.trim()) return;
       const isPct    = (c.payType||"אחוזים") === "אחוזים";
       const isArch   = isPct && ["אדריכל","אדריכלות","אדריכלים"].includes((fg.fieldName||"").trim());
-      const isPMRole = isPct && (fg.fieldName||"").includes("מנהל פרויקט");
+      const isPMRole = isPct && _isPMField(fg.fieldName);
       const pct      = Number(c.value||0) / 100;
       let fee = 0;
       if (c.subItems && c.subItems.length > 0) {
@@ -4217,7 +4232,7 @@ function buildBudgetAllRows({ quotesRows, consultantsRows, budgetState, statsRow
     if (payType !== "אחוזים") return Number(value || 0);
     const pct = Number(value || 0) / 100;
     if (["אדריכל","אדריכלות","אדריכלים"].includes((field||"").trim()))      return archBase      * pct;
-    if ((field||"").includes("מנהל פרויקט")) return contractorEst * pct;
+    if (_isPMField(field)) return contractorEst * pct;
     if (contractorEst) {
       const profPct = profStatPct(statsRows, field) / 100;
       return contractorEst * profPct * pct;
@@ -4657,7 +4672,7 @@ function BudgetTab({ quotesRows, consultantsRows, setConsultantsRows, budgetStat
                 }
                 const isPct      = r.payType === "אחוזים";
                 const isArch     = isPct && ["אדריכל","אדריכלות","אדריכלים"].includes((r.field||"").trim());
-                const isPM       = isPct && (r.field||"").includes("מנהל פרויקט");
+                const isPM       = isPct && _isPMField(r.field);
                 const hasCalc    = isPct && _contractorEst && (isArch || isPM || r.computedFee > 0);
                 const baseFee    = r.computedFee;
                 const totalFee   = baseFee + r.increases;
@@ -5041,7 +5056,7 @@ function TenderTab({ rows, setRows, quotesRows, consultantsRows, setConsultantsR
     (field.consultants||[]).filter(c=>c.approved&&c.name?.trim()&&(c.payType||"אחוזים")==="אחוזים").forEach(c => {
       const feePct  = Number(c.value||0);
       const isArch  = ["אדריכל","אדריכלות","אדריכלים"].includes((field.fieldName||"").trim());
-      const isPM    = (field.fieldName||"").includes("מנהל פרויקט");
+      const isPM    = _isPMField(field.fieldName);
       let sectionEst = 0;
       if (isArch && contractorEst)      sectionEst = archBase;
       else if (isPM && contractorEst)   sectionEst = contractorEst;
@@ -5274,7 +5289,7 @@ function ContractorTab({ rows, setRows, quotesRows, tenderRows, consultantsRows,
     (field.consultants||[]).filter(c=>c.approved&&c.name?.trim()&&(c.payType||"אחוזים")==="אחוזים").forEach(c => {
       const feePct  = Number(c.value||0);
       const isArch  = ["אדריכל","אדריכלות","אדריכלים"].includes((field.fieldName||"").trim());
-      const isPM    = (field.fieldName||"").includes("מנהל פרויקט");
+      const isPM    = _isPMField(field.fieldName);
       let sectionEst = 0;
       if (isArch && contractorEst)      sectionEst = archBase;
       else if (isPM && contractorEst)   sectionEst = contractorEst;
@@ -7444,7 +7459,7 @@ function CostsPage({ allData, projects, statsRows, suppliers }) {
           fee = c.subItems.reduce((s,it)=>s+Number(it.amount||0),0);
         } else if (!isPct) fee = Number(c.value||0);
         else if (["אדריכל","אדריכלות","אדריכלים"].includes((field.fieldName||"").trim()) && cEst) fee = archBase * pct;
-        else if ((field.fieldName||"").includes("מנהל פרויקט") && cEst) fee = cEst * pct;
+        else if (_isPMField(field.fieldName) && cEst) fee = cEst * pct;
         else if (cEst) { const pp = profStatPct(statsRows, field.fieldName)/100; fee = cEst * pp * pct; }
         rows.push({
           projName: proj.name,
@@ -7573,7 +7588,7 @@ function DashboardPage({ allData, projects, onNavigate, milestones, onMarkEmailS
     const archBase = cEst - cEst * devPct / 100;
     const fn = (fieldName||"").trim();
     if (["אדריכל","אדריכלות","אדריכלים"].includes(fn)) return archBase * pct;
-    if (fn.includes("מנהל פרויקט")) return cEst * pct;
+    if (_isPMField(fn)) return cEst * pct;
     const pp = profStatPct(statsRows, fieldName)/100;
     return cEst * pp * pct;
   };
@@ -8991,7 +9006,7 @@ function AppInner({ currentUser, userRole, setUserRole }) {
             let fee = 0;
             if (!isPct)                                                          fee = Number(c.value||0);
             else if (["אדריכל","אדריכלות","אדריכלים"].includes((fg.fieldName||"").trim()) && _cEst)       fee = _aBase * pct;
-            else if ((fg.fieldName||"").includes("מנהל פרויקט") && _cEst)       fee = _cEst * pct;
+            else if (_isPMField(fg.fieldName) && _cEst)       fee = _cEst * pct;
             else if (_cEst) { const pp = profStatPct(statsRows, fg.fieldName)/100; fee = _cEst*pp*pct; }
             exportPlanOnlyMap[key] = (exportPlanOnlyMap[key]||0) +
               ms.filter(m=>m.planOnly).reduce((s,m)=>s+fee*Number(m.pct||0)/100, 0);
@@ -9209,7 +9224,7 @@ function AppInner({ currentUser, userRole, setUserRole }) {
         (field.consultants||[]).filter(c=>c.approved&&c.name?.trim()&&(c.payType||"אחוזים")==="אחוזים").forEach(c => {
           const feePct = Number(c.value||0);
           const isArch = ["אדריכל","אדריכלות","אדריכלים"].includes((field.fieldName||"").trim());
-          const isPM   = (field.fieldName||"").includes("מנהל פרויקט");
+          const isPM   = _isPMField(field.fieldName);
           const isArchOrPM = isArch || isPM;
           let sectionEst = 0;
           if (isArch && cEst6)    sectionEst = archBase6;
@@ -9266,7 +9281,7 @@ function AppInner({ currentUser, userRole, setUserRole }) {
         (field.consultants||[]).filter(c=>c.approved&&c.name?.trim()&&(c.payType||"אחוזים")==="אחוזים").forEach(c => {
           const feePct  = Number(c.value||0);
           const isArch  = ["אדריכל","אדריכלות","אדריכלים"].includes((field.fieldName||"").trim());
-          const isPM    = (field.fieldName||"").includes("מנהל פרויקט");
+          const isPM    = _isPMField(field.fieldName);
           let sectionEst = 0;
           if (isArch && cEst)      sectionEst = archBase;
           else if (isPM && cEst)   sectionEst = cEst;
@@ -10047,7 +10062,7 @@ function AppInner({ currentUser, userRole, setUserRole }) {
                       let fee = 0;
                       if (!isPct) fee = Number(c.value||0);
                       else if (["אדריכל","אדריכלות","אדריכלים"].includes(fieldKey) && cEst) fee = _archBase * Number(c.value||0)/100;
-                      else if (fieldKey.includes("מנהל פרויקט") && cEst) fee = cEst * Number(c.value||0)/100;
+                      else if (_isPMField(fieldKey) && cEst) fee = cEst * Number(c.value||0)/100;
                       else if (cEst) { const pp = profStatPct(statsRows, fg.fieldName)/100; fee = cEst*pp*Number(c.value||0)/100; }
                       ms.filter(m => m.planOnly).forEach(m => {
                         planOnlyMap[key] = (planOnlyMap[key]||0) + fee * Number(m.pct||0) / 100;
